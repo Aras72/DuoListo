@@ -1,0 +1,18 @@
+{
+  "name": "duolisto",
+  "version": "0.2.1",
+  "private": true,
+  "type": "module",
+  "description": "ربات فارسی فهرست مشترک DuoListo برای زوج‌ها",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "check": "node --check src/index.js && node --check src/bot.js && node --check src/db.js"
+  },
+  "dependencies": {
+    "grammy": "^1.35.0",
+    "pg": "^8.13.1"
+  }
+}
