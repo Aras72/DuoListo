@@ -1,0 +1,178 @@
+import { Bot, InlineKeyboard } from 'grammy';
+import { randomBytes } from 'node:crypto';
+import { pool, query } from './db.js';
+
+const bot = new Bot(process.env.BOT_TOKEN);
+const C = {
+  shopping: ['🛒 خرید', 'لیست خرید'],
+  home: ['🏠 خانه', 'کارهای خانه'],
+  daily: ['📌 روزمره', 'کارهای روزمره'],
+  notes: ['💡 یادداشت‌ها', 'یادداشت‌ها'],
+};
+const help = 'راهنمای DuoListo\n/start شروع\n/invite دعوت نفر دوم\n/groupinvite اتصال گروه\n/connect CODE اتصال گروه\n/list نمایش دسته‌ها\n/add shopping شیر افزودن مورد\nدسته‌ها: shopping, home, daily, notes';
+
+async function userOf(from) {
+  const r = await query(`INSERT INTO users(telegram_id,first_name,username) VALUES($1,$2,$3)
+    ON CONFLICT(telegram_id) DO UPDATE SET first_name=EXCLUDED.first_name,username=EXCLUDED.username RETURNING *`,
+  [String(from.id), from.first_name || 'کاربر', from.username || null]);
+  return r.rows[0];
+}
+async function workspaceOfUser(uid) {
+  return (await query('SELECT w.* FROM workspaces w JOIN members m ON m.workspace_id=w.id WHERE m.user_id=$1', [uid])).rows[0] || null;
+}
+async function workspaceOfChat(chatId, uid) {
+  return (await query('SELECT w.* FROM workspaces w JOIN chat_bindings b ON b.workspace_id=w.id JOIN members m ON m.workspace_id=w.id WHERE b.chat_id=$1 AND m.user_id=$2', [String(chatId), uid])).rows[0] || null;
+}
+async function workspaceFor(ctx, u) {
+  return ctx.chat.type === 'private' ? workspaceOfUser(u.id) : workspaceOfChat(ctx.chat.id, u.id);
+}
+async function bindPrivate(wid, uid, chatId) {
+  await query(`INSERT INTO chat_bindings(workspace_id,chat_id,chat_type,linked_by) VALUES($1,$2,'private',$3)
+    ON CONFLICT(chat_id) DO UPDATE SET workspace_id=EXCLUDED.workspace_id,chat_type='private',linked_by=EXCLUDED.linked_by`, [wid, String(chatId), uid]);
+}
+async function createWorkspace(u, chatId) {
+  const found = await workspaceOfUser(u.id);
+  if (found) { await bindPrivate(found.id, u.id, chatId); return found; }
+  const c = await pool.connect();
+  try {
+    await c.query('BEGIN');
+    const w = (await c.query('INSERT INTO workspaces(created_by) VALUES($1) RETURNING *', [u.id])).rows[0];
+    await c.query("INSERT INTO members(workspace_id,user_id,role) VALUES($1,$2,'owner')", [w.id, u.id]);
+    await c.query("INSERT INTO chat_bindings(workspace_id,chat_id,chat_type,linked_by) VALUES($1,$2,'private',$3)", [w.id, String(chatId), u.id]);
+    await c.query('COMMIT'); return w;
+  } catch (e) { await c.query('ROLLBACK'); throw e; } finally { c.release(); }
+}
+async function invitation(wid, uid, purpose) {
+  const code = randomBytes(6).toString('hex').toUpperCase();
+  const hours = Math.max(1, Math.min(168, Number(process.env.INVITE_TTL_HOURS || 24)));
+  await query("INSERT INTO invitations(code,workspace_id,created_by,purpose,expires_at) VALUES($1,$2,$3,$4,NOW()+($5 * INTERVAL '1 hour'))", [code,wid,uid,purpose,hours]);
+  return code;
+}
+async function join(code, u, chat) {
+  const c = await pool.connect();
+  try {
+    await c.query('BEGIN');
+    const inv = (await c.query("SELECT * FROM invitations WHERE code=$1 AND purpose='member' AND used_at IS NULL AND expires_at>NOW() FOR UPDATE", [code.toUpperCase()])).rows[0];
+    if (!inv) { await c.query('ROLLBACK'); return 'کد دعوت معتبر نیست یا منقضی شده است.'; }
+    if (await workspaceOfUser(u.id)) { await c.query('ROLLBACK'); return 'این حساب قبلاً عضو یک فضای مشترک است.'; }
+    const n = Number((await c.query('SELECT COUNT(*)::int n FROM members WHERE workspace_id=$1', [inv.workspace_id])).rows[0].n);
+    if (n >= 2) { await c.query('ROLLBACK'); return 'ظرفیت این فضای مشترک تکمیل شده است.'; }
+    await c.query('INSERT INTO members(workspace_id,user_id) VALUES($1,$2)', [inv.workspace_id,u.id]);
+    await c.query('UPDATE invitations SET used_at=NOW() WHERE id=$1', [inv.id]);
+    if (chat.type === 'private') await c.query("INSERT INTO chat_bindings(workspace_id,chat_id,chat_type,linked_by) VALUES($1,$2,'private',$3) ON CONFLICT(chat_id) DO UPDATE SET workspace_id=EXCLUDED.workspace_id,chat_type='private',linked_by=EXCLUDED.linked_by", [inv.workspace_id,String(chat.id),u.id]);
+    await c.query('COMMIT'); return null;
+  } catch (e) { await c.query('ROLLBACK'); throw e; } finally { c.release(); }
+}
+async function categoryList(wid, cat, uid) {
+  let r = await query('SELECT * FROM lists WHERE workspace_id=$1 AND category=$2 AND archived=false', [wid,cat]);
+  if (r.rows[0]) return r.rows[0];
+  try { return (await query('INSERT INTO lists(workspace_id,category,title,created_by) VALUES($1,$2,$3,$4) RETURNING *', [wid,cat,C[cat][1],uid])).rows[0]; }
+  catch (e) { if (e.code !== '23505') throw e; return (await query('SELECT * FROM lists WHERE workspace_id=$1 AND category=$2 AND archived=false', [wid,cat])).rows[0]; }
+}
+async function itemsFor(wid, cat) {
+  const r = await query('SELECT i.id,i.title,i.done FROM items i JOIN lists l ON l.id=i.list_id WHERE l.workspace_id=$1 AND l.category=$2 AND l.archived=false ORDER BY i.id', [wid,cat]);
+  return r.rows;
+}
+function textFor(cat, items) {
+  const done = items.filter(x=>x.done).length;
+  return C[cat][0] + '\n' + (items.length ? items.map(x=>(x.done?'☑️':'▫️')+' '+x.title).join('\n') : 'هنوز موردی اضافه نشده است.') + `\n\n${done} از ${items.length} مورد انجام شده`;
+}
+function keyboard(cat, items) {
+  const k = new InlineKeyboard();
+  for (const x of items.slice(0,18)) k.text((x.done?'↩️ ':'☑️ ')+x.title.slice(0,22), 'toggle:'+x.id).row();
+  return k.text('➕ افزودن', 'add:'+cat).text('🔄 بروزرسانی', 'view:'+cat);
+}
+async function render(chatId, wid, cat, uid) {
+  const items = await itemsFor(wid,cat);
+  const sent = await bot.api.sendMessage(chatId,textFor(cat,items),{reply_markup:keyboard(cat,items)});
+  await query(`INSERT INTO list_views(workspace_id,chat_id,message_id,category) VALUES($1,$2,$3,$4)
+    ON CONFLICT(workspace_id,chat_id,category) DO UPDATE SET message_id=EXCLUDED.message_id,updated_at=NOW()`, [wid,String(chatId),sent.message_id,cat]);
+}
+async function refresh(wid,cat) {
+  const items = await itemsFor(wid,cat);
+  const views = (await query('SELECT chat_id,message_id FROM list_views WHERE workspace_id=$1 AND category=$2',[wid,cat])).rows;
+  for (const v of views) try {
+    await bot.api.editMessageText(v.chat_id,Number(v.message_id),textFor(cat,items),{reply_markup:keyboard(cat,items)});
+  } catch (e) { if (!String(e.description||e.message).includes('message is not modified')) console.warn('refresh:',e.description||e.message); }
+}
+async function menu(ctx,u) {
+  const w = await workspaceFor(ctx,u);
+  const k = new InlineKeyboard().text('🛒 خرید','view:shopping').text('🏠 خانه','view:home').row()
+    .text('📌 روزمره','view:daily').text('💡 یادداشت‌ها','view:notes').row()
+    .text('👥 دعوت نفر دوم','invite').text('🔗 اتصال گروه','groupinvite');
+  return ctx.reply(w ? 'به فضای مشترک DuoListo خوش آمدی.' : 'برای ساخت فضای مشترک، ربات را در چت خصوصی با /start راه‌اندازی کن.',{reply_markup:k});
+}
+
+bot.command('start', async ctx => {
+  const u=await userOf(ctx.from);
+  const payload=(ctx.match||'').trim();
+  if (payload.startsWith('join_')) {
+    const err=await join(payload.slice(5),u,ctx.chat);
+    if (err) return ctx.reply(err);
+    await ctx.reply('🎉 به فضای مشترک وصل شدی!');
+  }
+  if (ctx.chat.type==='private') {
+    const existed=await workspaceOfUser(u.id);
+    await createWorkspace(u,ctx.chat.id);
+    if (!existed) await ctx.reply('فضای مشترک DuoListo ساخته شد. حالا نفر دوم را دعوت کن.');
+  }
+  return menu(ctx,u);
+});
+bot.command('help',ctx=>ctx.reply(help));
+bot.command('list',async ctx=>menu(ctx,await userOf(ctx.from)));
+bot.command('invite',async ctx=>{
+  const u=await userOf(ctx.from), w=await workspaceFor(ctx,u);
+  if (!w || ctx.chat.type!=='private') return ctx.reply('این دستور را در چت خصوصی ربات بفرست.');
+  const code=await invitation(w.id,u.id,'member'), me=await bot.api.getMe();
+  return ctx.reply(`لینک دعوت نفر دوم:\nhttps://t.me/${me.username}?start=join_${code}\n\nاعتبار: ۲۴ ساعت (یک‌بار مصرف).`);
+});
+bot.command('groupinvite',async ctx=>{
+  const u=await userOf(ctx.from), w=await workspaceFor(ctx,u);
+  if (!w || ctx.chat.type!=='private') return ctx.reply('این دستور را در چت خصوصی ربات بفرست.');
+  const code=await invitation(w.id,u.id,'group');
+  return ctx.reply(`ربات را به گروه اضافه کن و سپس در گروه بفرست:\n/connect ${code}\n\nاعتبار: ۲۴ ساعت.`);
+});
+bot.command('connect',async ctx=>{
+  const u=await userOf(ctx.from);
+  if (ctx.chat.type==='private') return ctx.reply('این دستور را داخل گروه اجرا کن.');
+  const code=(ctx.match||'').trim().toUpperCase();
+  const r=await query("SELECT i.* FROM invitations i JOIN members m ON m.workspace_id=i.workspace_id WHERE i.code=$1 AND i.purpose='group' AND i.used_at IS NULL AND i.expires_at>NOW() AND m.user_id=$2",[code,u.id]);
+  if (!r.rows[0]) return ctx.reply('کد اتصال معتبر نیست یا اجازه اتصال این گروه را نداری.');
+  await query("INSERT INTO chat_bindings(workspace_id,chat_id,chat_type,linked_by) VALUES($1,$2,$3,$4) ON CONFLICT(chat_id) DO UPDATE SET workspace_id=EXCLUDED.workspace_id,chat_type=EXCLUDED.chat_type,linked_by=EXCLUDED.linked_by",[r.rows[0].workspace_id,String(ctx.chat.id),ctx.chat.type,u.id]);
+  await query('UPDATE invitations SET used_at=NOW() WHERE id=$1',[r.rows[0].id]);
+  return ctx.reply('✅ گروه به فضای مشترک متصل شد.');
+});
+bot.command('add',async ctx=>{
+  const u=await userOf(ctx.from),w=await workspaceFor(ctx,u);
+  if (!w) return ctx.reply('ابتدا در چت خصوصی /start را اجرا کن.');
+  const m=(ctx.match||'').match(/^(shopping|home|daily|notes)\s+([\s\S]+)$/);
+  if (!m) return ctx.reply('فرمت: /add shopping شیر');
+  const list=await categoryList(w.id,m[1],u.id);
+  const names=m[2].split(/\n|،|,/).map(s=>s.trim()).filter(Boolean).slice(0,30);
+  for (const name of names) await query('INSERT INTO items(list_id,title,created_by) VALUES($1,$2,$3)',[list.id,name.slice(0,200),u.id]);
+  await refresh(w.id,m[1]);
+  return ctx.reply(`${names.length} مورد به ${C[m[1]][1]} اضافه شد.`);
+});
+bot.command('cancel',ctx=>ctx.reply('عملیات لغو شد.'));
+bot.on('callback_query:data',async ctx=>{
+  const u=await userOf(ctx.from),w=await workspaceFor(ctx,u),data=ctx.callbackQuery.data;
+  if (data==='invite'||data==='groupinvite') { await ctx.answerCallbackQuery(); return ctx.reply(data==='invite'?'برای دعوت نفر دوم /invite را بفرست.':'برای اتصال گروه /groupinvite را در خصوصی بفرست.'); }
+  if (!w) return ctx.answerCallbackQuery({text:'به این فضای مشترک دسترسی نداری.'});
+  if (data.startsWith('view:')) {
+    const cat=data.slice(5); if (!C[cat]) return ctx.answerCallbackQuery({text:'دسته نامعتبر است.'});
+    await ctx.answerCallbackQuery(); return render(ctx.chat.id,w.id,cat,u.id);
+  }
+  if (data.startsWith('toggle:')) {
+    const id=data.slice(7);
+    const r=await query('UPDATE items i SET done=NOT i.done,completed_by=CASE WHEN i.done THEN NULL ELSE $1 END FROM lists l WHERE i.id=$2 AND l.id=i.list_id AND l.workspace_id=$3 RETURNING l.category',[u.id,id,w.id]);
+    await ctx.answerCallbackQuery({text:r.rowCount?'وضعیت تغییر کرد.':'مورد پیدا نشد.'});
+    if (r.rowCount) await refresh(w.id,r.rows[0].category);
+    return;
+  }
+  if (data.startsWith('add:')) {
+    const cat=data.slice(4); if (!C[cat]) return ctx.answerCallbackQuery({text:'دسته نامعتبر است.'});
+    await ctx.answerCallbackQuery(); return ctx.reply(`برای افزودن مورد از دستور زیر استفاده کن:\n/add ${cat} نام مورد`);
+  }
+});
+bot.catch(err=>console.error('Telegram update error:',err));
+export { bot };
