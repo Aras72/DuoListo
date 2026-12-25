@@ -9,7 +9,9 @@ const C = {
   daily: ['📌 روزمره', 'کارهای روزمره'],
   notes: ['💡 یادداشت‌ها', 'یادداشت‌ها'],
 };
-const help = 'راهنمای DuoListo\n/start شروع\n/invite دعوت نفر دوم\n/groupinvite اتصال گروه\n/connect CODE اتصال گروه\n/list نمایش دسته‌ها\n/add shopping شیر افزودن مورد\nدسته‌ها: shopping, home, daily, notes';
+const help = 'راهنمای DuoListo\n/shop خرید\n/home کارهای خانه\n/daily کارهای روزمره\nموردها را با «،» جدا کن: /shop شیر، نان، تخم‌مرغ\n/invite دعوت نفر دوم\n/list نمایش دسته‌ها';
+const waiting = new Map(); // chat:user -> category expecting the next message
+const keyOf = ctx => ctx.chat.id + ':' + ctx.from.id;
 
 async function userOf(from) {
   const r = await query(`INSERT INTO users(telegram_id,first_name,username) VALUES($1,$2,$3)
@@ -74,12 +76,13 @@ async function itemsFor(wid, cat) {
   return r.rows;
 }
 function textFor(cat, items) {
-  const done = items.filter(x=>x.done).length;
-  return C[cat][0] + '\n' + (items.length ? items.map(x=>(x.done?'☑️':'▫️')+' '+x.title).join('\n') : 'هنوز موردی اضافه نشده است.') + `\n\n${done} از ${items.length} مورد انجام شده`;
+  if (!items.length) return C[cat][0] + '\n\nهنوز موردی اضافه نشده است.';
+  return C[cat][0] + `\n${items.filter(x=>x.done).length} از ${items.length} مورد انجام شده`;
 }
 function keyboard(cat, items) {
   const k = new InlineKeyboard();
-  for (const x of items.slice(0,18)) k.text((x.done?'↩️ ':'☑️ ')+x.title.slice(0,22), 'toggle:'+x.id).row();
+  // Telegram allows 100 buttons per message
+  for (const x of items.slice(-98)) k.text((x.done?'✅ ':'⬜️ ')+x.title.slice(0,60), 'toggle:'+x.id).row();
   return k.text('➕ افزودن', 'add:'+cat).text('🔄 بروزرسانی', 'view:'+cat);
 }
 async function render(chatId, wid, cat, uid) {
@@ -99,7 +102,7 @@ async function menu(ctx,u) {
   const w = await workspaceFor(ctx,u);
   const k = new InlineKeyboard().text('🛒 خرید','view:shopping').text('🏠 خانه','view:home').row()
     .text('📌 روزمره','view:daily').text('💡 یادداشت‌ها','view:notes').row()
-    .text('👥 دعوت نفر دوم','invite').text('🔗 اتصال گروه','groupinvite');
+    .text('👥 دعوت نفر دوم','invite');
   return ctx.reply(w ? 'به فضای مشترک DuoListo خوش آمدی.' : 'برای ساخت فضای مشترک، ربات را در چت خصوصی با /start راه‌اندازی کن.',{reply_markup:k});
 }
 
@@ -142,21 +145,37 @@ bot.command('connect',async ctx=>{
   await query('UPDATE invitations SET used_at=NOW() WHERE id=$1',[r.rows[0].id]);
   return ctx.reply('✅ گروه به فضای مشترک متصل شد.');
 });
-bot.command('add',async ctx=>{
-  const u=await userOf(ctx.from),w=await workspaceFor(ctx,u);
-  if (!w) return ctx.reply('ابتدا در چت خصوصی /start را اجرا کن.');
-  const m=(ctx.match||'').match(/^(shopping|home|daily|notes)\s+([\s\S]+)$/);
-  if (!m) return ctx.reply('فرمت: /add shopping شیر');
-  const list=await categoryList(w.id,m[1],u.id);
-  const names=m[2].split(/\n|،|,/).map(s=>s.trim()).filter(Boolean).slice(0,30);
-  for (const name of names) await query('INSERT INTO items(list_id,title,created_by) VALUES($1,$2,$3)',[list.id,name.slice(0,200),u.id]);
-  await refresh(w.id,m[1]);
-  return ctx.reply(`${names.length} مورد به ${C[m[1]][1]} اضافه شد.`);
+async function addItems(ctx, u, w, cat, text) {
+  const names = text.split(/\n|،|,/).map(s=>s.trim()).filter(Boolean).slice(0,50);
+  if (names.length) {
+    const list = await categoryList(w.id,cat,u.id);
+    for (const name of names) await query('INSERT INTO items(list_id,title,created_by) VALUES($1,$2,$3)',[list.id,name.slice(0,200),u.id]);
+    await refresh(w.id,cat);
+  }
+  return render(ctx.chat.id,w.id,cat,u.id);
+}
+for (const [command, cat] of [['shop','shopping'],['home','home'],['daily','daily']]) {
+  bot.command(command, async ctx => {
+    const u=await userOf(ctx.from), w=await workspaceFor(ctx,u);
+    if (!w) return ctx.reply('ابتدا در چت خصوصی /start را اجرا کن.');
+    const text=(ctx.match||'').trim();
+    if (text) { waiting.delete(keyOf(ctx)); return addItems(ctx,u,w,cat,text); }
+    await render(ctx.chat.id,w.id,cat,u.id);
+    waiting.set(keyOf(ctx),cat);
+    return ctx.reply('برای افزودن، موردها را در یک پیام بفرست و با «،» جدا کن.');
+  });
+}
+bot.command('cancel',ctx=>{ waiting.delete(keyOf(ctx)); return ctx.reply('عملیات لغو شد.'); });
+bot.on('message:text', async ctx => {
+  const cat = waiting.get(keyOf(ctx));
+  if (!cat || ctx.message.text.startsWith('/')) return;
+  waiting.delete(keyOf(ctx));
+  const u=await userOf(ctx.from), w=await workspaceFor(ctx,u);
+  if (w) return addItems(ctx,u,w,cat,ctx.message.text);
 });
-bot.command('cancel',ctx=>ctx.reply('عملیات لغو شد.'));
 bot.on('callback_query:data',async ctx=>{
   const u=await userOf(ctx.from),w=await workspaceFor(ctx,u),data=ctx.callbackQuery.data;
-  if (data==='invite'||data==='groupinvite') { await ctx.answerCallbackQuery(); return ctx.reply(data==='invite'?'برای دعوت نفر دوم /invite را بفرست.':'برای اتصال گروه /groupinvite را در خصوصی بفرست.'); }
+  if (data==='invite') { await ctx.answerCallbackQuery(); return ctx.reply('برای دعوت نفر دوم /invite را بفرست.'); }
   if (!w) return ctx.answerCallbackQuery({text:'به این فضای مشترک دسترسی نداری.'});
   if (data.startsWith('view:')) {
     const cat=data.slice(5); if (!C[cat]) return ctx.answerCallbackQuery({text:'دسته نامعتبر است.'});
@@ -164,15 +183,22 @@ bot.on('callback_query:data',async ctx=>{
   }
   if (data.startsWith('toggle:')) {
     const id=data.slice(7);
-    const r=await query('UPDATE items i SET done=NOT i.done,completed_by=CASE WHEN i.done THEN NULL ELSE $1 END FROM lists l WHERE i.id=$2 AND l.id=i.list_id AND l.workspace_id=$3 RETURNING l.category',[u.id,id,w.id]);
+    const r=await query('UPDATE items i SET done=NOT i.done,completed_by=CASE WHEN i.done THEN NULL ELSE $1::bigint END FROM lists l WHERE i.id=$2 AND l.id=i.list_id AND l.workspace_id=$3 RETURNING l.category',[u.id,id,w.id]);
     await ctx.answerCallbackQuery({text:r.rowCount?'وضعیت تغییر کرد.':'مورد پیدا نشد.'});
     if (r.rowCount) await refresh(w.id,r.rows[0].category);
     return;
   }
   if (data.startsWith('add:')) {
     const cat=data.slice(4); if (!C[cat]) return ctx.answerCallbackQuery({text:'دسته نامعتبر است.'});
-    await ctx.answerCallbackQuery(); return ctx.reply(`برای افزودن مورد از دستور زیر استفاده کن:\n/add ${cat} نام مورد`);
+    await ctx.answerCallbackQuery(); waiting.set(keyOf(ctx),cat);
+    return ctx.reply('موردها را در یک پیام بفرست و با «،» جدا کن.');
   }
 });
 bot.catch(err=>console.error('Telegram update error:',err));
+bot.api.setMyCommands([
+  { command: 'shop', description: 'لیست خرید' },
+  { command: 'home', description: 'کارهای خانه' },
+  { command: 'daily', description: 'کارهای روزمره' },
+  { command: 'invite', description: 'دعوت نفر دوم' },
+]).catch(e => console.warn('setMyCommands:', e.message));
 export { bot };
